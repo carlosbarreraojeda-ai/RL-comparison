@@ -287,6 +287,7 @@ class TradingEnv(gym.Env):
     def get_metrics(self):
         return self.results_metrics
     def log(self):
+        print("is any body out there")
         if self.verbose > 0:
             text = ""
             for key, value in self.results_metrics.items():

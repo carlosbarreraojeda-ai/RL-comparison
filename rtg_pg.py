@@ -5,14 +5,27 @@ from torch.optim import Adam
 import numpy as np
 
 
-
+# RTG: Reward to go
 class Rtg_Pg:
-    def __init__(self,the_env):
+
+    def __init__(self,the_env=None):
+        """
+        if torch.cuda.is_available():
+            print("CUDA is available.")
+            print(f"Number of GPUs: {torch.cuda.device_count()}")
+            print(f"Current GPU device name: {torch.cuda.get_device_name(torch.cuda.current_device())}")
+        else:
+            print("CUDA is not available. Using CPU.")
+        """
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.the_env = the_env
+        self.the_logit_net = None
 
-
+    def set_env(self,the_env):
+        self.the_env = the_env
+        
     def mlp(self,sizes, activation=nn.Tanh, output_activation=nn.Identity):
-        # Build a feedforward neural network.
+        # Build a feedforward neural network. AKA a multy layer perceptron
         layers = []
         for j in range(len(sizes) - 1):
             act = activation if j < len(sizes) - 2 else output_activation
@@ -27,132 +40,99 @@ class Rtg_Pg:
             rtgs[i] = rews[i] + (rtgs[i + 1] if i + 1 < n else 0)
         return rtgs
 
+    def get_policy(self,obs):
+        assert self.the_logit_net is not None, "the logits net is None, the object needs to be initialized/trained"
+        logits = self.the_logit_net(obs)
+        return Categorical(logits=logits)
 
-    def train(self,hidden_sizes=[32], lr=1e-2,
-              epochs=50, batch_size=5000, render=False):
-        # make environment, check spaces, get obs / act dims
-        # env = gym.make(env_name)
-        env = self.the_env
-        # assert isinstance(env.observation_space, Box), \
-        "This example only works for envs with continuous state spaces."
-        # assert isinstance(env.action_space, Discrete), \
-        "This example only works for envs with discrete action spaces."
-
-        obs_dim = env.observation_space.shape[0]
-        n_acts = env.action_space.n
-        # print(obs_dim, n_acts)
-        # make core of policy network
-        logits_net = self.mlp(sizes=[obs_dim] + hidden_sizes + [n_acts])
-
-        # make function to compute action distribution
-        def get_policy(obs):
-            logits = logits_net(obs)
-            return Categorical(logits=logits)
-
-        # make action selection function (outputs int actions, sampled from policy)
+    def get_action(self, obs):
         # function samples actions based on probabilities computed from the logits.
-        def get_action(obs):
-            return get_policy(obs).sample().item()
-
-        # make loss function whose gradient, for the right data, is policy gradient
-        def compute_loss(obs, act, weights):
-            logp = get_policy(obs).log_prob(act)
-
-            # 1/|D| ΣΣ ∇logπ(a|s) * R^ The loss function is an expectation and can be estimate with a mean
-            # Negative to maximize the gradient
-            return -(logp * weights).mean()
-
-        # make optimizer
-        optimizer = Adam(logits_net.parameters(), lr=lr)
+        return self.get_policy(obs).sample().item()
 
         # for training policy
-        def train_one_epoch():
-            # make some empty lists for logging.
-            batch_obs = []  # for observations
-            batch_acts = []  # for actions
-            batch_weights = []  # for reward-to-go weighting in policy gradient
-            batch_rets = []  # for measuring episode returns
-            batch_lens = []  # for measuring episode lengths
 
-            # reset episode-specific variables
-            obs, info = env.reset()  # first obs comes from starting distribution
-            done = False  # signal from environment that episode is over
-            ep_rews = []  # list for rewards accrued throughout ep
+    def train_one_epoch(self, curf_epoch=0, epoch=0, plot=False, optimizer=None,
+                        x_graph_values=None, y_graph_values=None, initial_port_value = 1000):
 
-            # render first episode of each epoch
-            finished_rendering_this_epoch = False
+        batch_obs = []  # for observations
+        batch_acts = []  # for actions
+        batch_weights = []  # for reward-to-go weighting in policy gradient
+        batch_rets = []  # for measuring episode returns
+        batch_lens = []  # for measuring episode lengths
+        if plot:
+            x_graph_values = []
+            y_graph_values = []
 
-            # collect experience by acting in the environment with current policy
-            while True:
+        # reset episode-specific variables
+        obs, info = self.the_env.reset() # first obs comes from starting distribution
+        #print(info)
+        ep_rews = []  # list for rewards accrued throughout ep
 
-                # rendering
-                """
-                if (not finished_rendering_this_epoch) and render:
-                    env.render()
-                """
-                # save obs
-                batch_obs.append(obs.copy())
-                # act in the environment
-                act = get_action(torch.as_tensor(obs))
-                # print('this is my next act: {}'.format(act))
-                obs, rew, done, truncate, info = env.step(act)
-                if truncate:
-                    done = True
-                # print('Im done: {}'.format(done))
-                # save action, reward
-                batch_acts.append(act)
-                ep_rews.append(rew)
+        # make function to compute action distribution
+        def loss(obs, act, weights):
+            logp = self.get_policy(obs).log_prob(act)
+            # 1/|D| ΣΣ ∇logπ(a|s) * R^ The loss function is an expectation and can be estimate with a mean
+            return torch.mean(-(logp * weights))
 
-                if done:
-                    # print("this is working, but why is it breaking")
-                    # if episode is over, record info about episode
-                    ep_ret, ep_len = sum(ep_rews), len(ep_rews)
-                    batch_rets.append(ep_ret)
-                    batch_lens.append(ep_len)
+        # collect experience by acting in the environment with current policy
+        while True:
+            batch_obs.append(obs.copy())
+            act = self.get_action(torch.as_tensor(obs).to(self.device))
+            obs, rew, done, truncate, info = self.the_env.step(act)
+            batch_acts.append(act)
+            ep_rews.append(rew)
 
-                    # the weight for each logprob(a_t|s_t) is reward-to-go from t
-                    batch_weights += list(self.reward_to_go(ep_rews))
+            if plot and curf_epoch == epoch:
+                x_graph_values.append(info['date'])
+                y_graph_values.append(info['portfolio_valuation'] / initial_port_value)
 
-                    # reset episode-specific variables
-                    obs, info = env.reset()
-                    done = False
-                    ep_rews = []
+            if done or truncate:
+                # if episode is over, record info about episode
+                ep_ret, ep_len = sum(ep_rews), len(ep_rews)
+                batch_rets.append(ep_ret)
+                batch_lens.append(ep_len)
 
-                    # won't render again this epoch
-                    finished_rendering_this_epoch = True
+                # the weight for each logprob(a_t|s_t) is reward-to-go from t
+                batch_weights += list(self.reward_to_go(ep_rews))
+                break
 
-                    # end experience loop if we have enough of it
-                    if len(batch_obs) > batch_size:
-                        break
-
+        if optimizer is not None:
             # take a single policy gradient update step
             optimizer.zero_grad()
-            batch_loss = compute_loss(obs=torch.as_tensor(np.array(batch_obs), dtype=torch.float32),
-                                      act=torch.as_tensor(np.array(batch_acts), dtype=torch.int32),
-                                      weights=torch.as_tensor(np.array(batch_weights), dtype=torch.float32)
-                                      )
+            batch_loss = loss(obs=torch.as_tensor(np.array(batch_obs), dtype=torch.float32).to(self.device),
+                                  act=torch.as_tensor(np.array(batch_acts), dtype=torch.int32).to(self.device),
+                                  weights=torch.as_tensor(np.array(batch_weights), dtype=torch.float32).to(self.device)
+                                  )
             batch_loss.backward()
             optimizer.step()
-            return batch_loss, batch_rets, batch_lens
+        return batch_rets, batch_lens, x_graph_values, y_graph_values
+
+
+    def train(self,hidden_sizes=[32], lr=1e-2,
+              epochs=50, plot=False, initial_port_value = 1000):
+
+        obs_dim = self.the_env.observation_space.shape[0]
+        n_acts = self.the_env.action_space.n
+        # make core of policy network
+        self.the_logit_net = self.mlp(sizes=[obs_dim] + hidden_sizes + [n_acts]).to(self.device)
+
+        x_graph_values = None
+        y_graph_values = None
+        # make optimizer
+        optimizer = Adam(self.the_logit_net.parameters(), lr=lr)
 
         # training loop
-        for i in range(epochs):
-            batch_loss, batch_rets, batch_lens = train_one_epoch()
-            print(batch_loss, batch_rets)
-            print('epoch: %3d \t loss: %.3f \t return: %.3f \t ep_len: %.3f' %
-                  (i, batch_loss.item(), np.mean(batch_rets), np.mean(batch_lens)))
-            print("Is it ending")
+        for curr_epoch in range(epochs):
+            batch_rets, batch_lens,x_graph_values, y_graph_values= self.train_one_epoch(curr_epoch,epoch=epochs-1,plot=plot,optimizer=optimizer,initial_port_value=initial_port_value)
+            #print('epoch: %3d \t  return: %.3f \t ep_len: %.3f' %
+             #     (curr_epoch, np.mean(batch_rets), np.mean(batch_lens)))
 
+        return x_graph_values, y_graph_values
 
-"""
-if __name__ == '__main__':
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--env_name', '--env', type=str, default='CartPole-v0')
-    parser.add_argument('--render', action='store_true')
-    parser.add_argument('--lr', type=float, default=1e-2)
-    args = parser.parse_args()
-    print('\nUsing reward-to-go formulation of policy gradient.\n')
-    train(set_env(), render=args.render, lr=args.lr)
-"""
+    def predict(self,the_env,initial_port_value = 1000,plot=False):
+        """
+        need to figure out how to implement during production. how will step calculate an actual action ?
+        """
+        self.set_env(the_env)
+        _, _,x_graph_values, y_graph_values = self.train_one_epoch(plot=plot,initial_port_value=initial_port_value)
+        return x_graph_values, y_graph_values
